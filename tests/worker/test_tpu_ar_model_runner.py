@@ -331,11 +331,23 @@ def test_capture_model_audio_warmup(
     def _timed(_label: str) -> Any:
         return nullcontext()
 
+    def _record_row_buckets(_self: Any, max_tokens: int) -> None:
+        events.append(("row_buckets", max_tokens))
+
     monkeypatch.setattr(TPUModelRunner, "capture_model", _record_super_capture)
     monkeypatch.setattr(
         "vllm_omni_torchtpu.worker.tpu_ar_model_runner.precompile_omni_ar_encoders",
         _record_precompile,
     )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner._static_merge_active",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        TPUARModelRunner, "_precompile_mm_row_buckets", _record_row_buckets
+    )
+    tpu_ar_model_runner.supports_mm_inputs = True
+    tpu_ar_model_runner.device = torch.device("tpu")
     mm_config = SimpleNamespace(get_limit_per_prompt=lambda m: 1 if m == "audio" else 0)
     unwrapped_model = SimpleNamespace()
     tpu_ar_model_runner.enforce_eager = enforce_eager
@@ -358,4 +370,194 @@ def test_capture_model_audio_warmup(
     want: list[tuple[Any, ...]] = [("super_capture",)]
     if expected is not None:
         want.append(("precompile", unwrapped_model, expected, mm_config, _timed))
+        want.append(("row_buckets", expected))
     assert events == want
+
+
+@pytest.mark.parametrize(
+    ("supports_mm_inputs", "device", "static_merge"),
+    [
+        pytest.param(False, "tpu", True, id="no_mm_inputs"),
+        pytest.param(True, "cpu", True, id="not_tpu"),
+        pytest.param(True, "tpu", False, id="upstream_merge"),
+    ],
+)
+def test_capture_model_skips_row_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    supports_mm_inputs: bool,
+    device: str,
+    static_merge: bool,
+) -> None:
+    def _fail_row_buckets(_self: Any, _max_tokens: int) -> None:
+        raise AssertionError("row-bucket warmup must be skipped")
+
+    monkeypatch.setattr(TPUModelRunner, "capture_model", lambda _self: None)
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.precompile_omni_ar_encoders",
+        lambda *_, **__: None,
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner._static_merge_active",
+        lambda: static_merge,
+    )
+    monkeypatch.setattr(
+        TPUARModelRunner, "_precompile_mm_row_buckets", _fail_row_buckets
+    )
+    monkeypatch.setattr(tpu_ar_model_runner, "get_model", lambda: SimpleNamespace())
+    tpu_ar_model_runner.enforce_eager = False
+    tpu_ar_model_runner._pp_is_first = True
+    tpu_ar_model_runner._precompile_timed = lambda _label: nullcontext()
+    tpu_ar_model_runner.supports_mm_inputs = supports_mm_inputs
+    tpu_ar_model_runner.device = torch.device(device)
+    tpu_ar_model_runner.mm_budget = None
+    tpu_ar_model_runner.scheduler_config = SimpleNamespace(
+        max_num_encoder_input_tokens=4096
+    )
+    tpu_ar_model_runner.capture_model()
+
+
+def _mm_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    runner: TPUARModelRunner,
+    *,
+    static_merge: bool = True,
+) -> list[tuple[list[torch.Tensor], torch.Tensor]]:
+    """Stub the base merge and record what the override hands to it."""
+    seen: list[tuple[list[torch.Tensor], torch.Tensor]] = []
+
+    def _record_get_model_inputs(
+        _self: Any, input_ids: torch.Tensor, mm_embed_inputs: Any
+    ) -> tuple[None, torch.Tensor]:
+        seen.append(mm_embed_inputs)
+        return None, torch.zeros((input_ids.shape[0], 8))
+
+    monkeypatch.setattr(TPUModelRunner, "_get_model_inputs", _record_get_model_inputs)
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner._static_merge_active",
+        lambda: static_merge,
+    )
+    runner.device = torch.device("tpu")
+    object.__setattr__(runner.model_config, "get_hidden_size", lambda: 8)
+    return seen
+
+
+@pytest.mark.parametrize("static_merge", [True, False])
+def test_get_model_inputs_pads_rows_only_for_static_merge(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    static_merge: bool,
+) -> None:
+    seen = _mm_runner(monkeypatch, tpu_ar_model_runner, static_merge=static_merge)
+    flat = torch.randn(256, 8)
+    chunk = [flat[3:73]]
+    is_mm = torch.ones(70, dtype=torch.bool)
+    tpu_ar_model_runner._get_model_inputs(torch.zeros(70), (chunk, is_mm))
+    ((mm_embeds, mask),) = seen
+    assert mask is is_mm
+    if static_merge:
+        assert len(mm_embeds) == 1 and mm_embeds[0].shape == (128, 8)
+        torch.testing.assert_close(mm_embeds[0][:70], chunk[0], rtol=0, atol=0)
+    else:
+        assert mm_embeds is chunk
+
+
+def test_get_model_inputs_keeps_deepstack_rows(
+    monkeypatch: pytest.MonkeyPatch, tpu_ar_model_runner: TPUARModelRunner
+) -> None:
+    seen = _mm_runner(monkeypatch, tpu_ar_model_runner)
+    # DeepStack vision rows are wider than the hidden size and split downstream.
+    chunk = [torch.randn(70, 32)]
+    tpu_ar_model_runner._get_model_inputs(
+        torch.zeros(70), (chunk, torch.ones(70, dtype=torch.bool))
+    )
+    assert seen[0][0] is chunk
+
+
+def test_precompile_mm_row_buckets_covers_buckets(
+    monkeypatch: pytest.MonkeyPatch, tpu_ar_model_runner: TPUARModelRunner
+) -> None:
+    seen = _mm_runner(monkeypatch, tpu_ar_model_runner)
+    gathers: list[tuple[tuple[int, ...], tuple[int, ...], int, torch.device]] = []
+
+    def _record_gather(
+        source_rows: Any, buckets: Any, width: int, dtype: Any, device: Any
+    ) -> int:
+        gathers.append((tuple(source_rows), tuple(buckets), width, device))
+        return 0
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.precompile_gather_rows_padded",
+        _record_gather,
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.omni_ar_encoder_output_rows",
+        lambda *_, **__: (104, 208),
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.synchronize_tensors",
+        lambda *_, **__: None,
+    )
+    monkeypatch.setattr(tpu_ar_model_runner, "get_model", lambda: SimpleNamespace())
+    object.__setattr__(tpu_ar_model_runner.model_config, "dtype", torch.float32)
+    # Run on host tensors; only the shapes matter here.
+    tpu_ar_model_runner.device = torch.device("cpu")
+    tpu_ar_model_runner.num_tokens_paddings = [16, 128, 256]
+    monkeypatch.setattr(
+        TPUARModelRunner,
+        "_pad_mm_rows",
+        lambda _self, embeds: embeds[0],
+    )
+    tpu_ar_model_runner._precompile_mm_row_buckets(512)
+    assert gathers == [
+        ((104, 208, 64, 128, 256, 512), (64, 128, 256, 512), 8, torch.device("cpu"))
+    ]
+    merged = [(mask.shape[0], embeds[0].shape[0]) for embeds, mask in seen]
+    assert merged == [
+        (16, 64),
+        (128, 64),
+        (128, 128),
+        (256, 64),
+        (256, 128),
+        (256, 256),
+    ]
+
+
+def _strict_merge(
+    inputs_embeds: torch.Tensor, mm_embeds: list[torch.Tensor], is_mm: torch.Tensor
+) -> torch.Tensor:
+    if mm_embeds[0].shape[0] != int(is_mm.sum()):
+        raise ValueError("Attempted to assign rows to placeholders")
+    return inputs_embeds
+
+
+def _padded_merge(
+    inputs_embeds: torch.Tensor, mm_embeds: list[torch.Tensor], is_mm: torch.Tensor
+) -> torch.Tensor:
+    return inputs_embeds
+
+
+@pytest.mark.parametrize(
+    ("installed", "merge", "expected"),
+    [
+        pytest.param(True, _padded_merge, True, id="padding_tolerant"),
+        pytest.param(True, _strict_merge, False, id="exact_count"),
+        pytest.param(False, _padded_merge, False, id="upstream"),
+    ],
+)
+def test_static_merge_active_probes_padding_support(
+    monkeypatch: pytest.MonkeyPatch, installed: bool, merge: Any, expected: bool
+) -> None:
+    import vllm.model_executor.models.utils as vllm_model_utils
+
+    from vllm_omni_torchtpu.worker import tpu_ar_model_runner
+
+    monkeypatch.setattr(
+        vllm_model_utils, "_tpu_static_merge_mm_patch", installed, raising=False
+    )
+    monkeypatch.setattr(vllm_model_utils, "_merge_multimodal_embeddings", merge)
+    tpu_ar_model_runner._static_merge_active.cache_clear()
+    try:
+        assert tpu_ar_model_runner._static_merge_active() is expected
+    finally:
+        tpu_ar_model_runner._static_merge_active.cache_clear()
